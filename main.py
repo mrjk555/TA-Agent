@@ -1,7 +1,7 @@
 import os
 import requests
 import pandas as pd
-import pandas_ta as ta
+import ta
 from google import genai
 from google.genai import types
 
@@ -46,12 +46,18 @@ def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=100):
     df = df.sort_values("timestamp").reset_index(drop=True)
     return df
 
+
 def calculate_technical_indicators(df):
-    """Tính toán các chỉ báo kỹ thuật như TradingView: EMA 20/50, RSI, ATR, Bollinger Bands"""
-    df["EMA_20"] = ta.ema(df["close"], length=20)
-    df["EMA_50"] = ta.ema(df["close"], length=50)
-    df["RSI_14"] = ta.rsi(df["close"], length=14)
-    df["ATR_14"] = ta.atr(df["high"], df["low"], df["close"], length=14)
+    """Tính toán các chỉ báo kỹ thuật: EMA, RSI, ATR"""
+    # Tính EMA 20 và EMA 50
+    df["EMA_20"] = ta.trend.ema_indicator(df["close"], window=20)
+    df["EMA_50"] = ta.trend.ema_indicator(df["close"], window=50)
+    
+    # Tính RSI 14
+    df["RSI_14"] = ta.momentum.rsi(df["close"], window=14)
+    
+    # Tính ATR 14
+    df["ATR_14"] = ta.volatility.average_true_range(df["high"], df["low"], df["close"], window=14)
     
     # Lấy nến hiện tại và nến trước đó
     curr = df.iloc[-1]

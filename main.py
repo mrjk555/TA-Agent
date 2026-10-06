@@ -109,16 +109,19 @@ Trình bày ngắn gọn, súc tích bằng Tiếng Việt dưới dạng Markdo
     return response.text
 
 def send_telegram_alert(message):
-    """Gửi thông điệp tới Telegram Bot"""
+    """Gửi thông điệp tới Telegram Bot an toàn, tránh lỗi 400 Markdown"""
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    
+    # 1. Thử gửi dạng text thuần trước (không kèm parse_mode để tránh lỗi cú pháp đặc biệt của AI)
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "Markdown"
+        "text": message
     }
+    
     resp = requests.post(url, json=payload, timeout=10)
+    if not resp.ok:
+        print(f"Chi tiết lỗi từ Telegram API: {resp.text}")
     resp.raise_for_status()
-
 def main():
     print(f"Đang phân tích {SYMBOL} từ sàn BingX...")
     try:
@@ -128,7 +131,7 @@ def main():
         
         analysis = ask_ai_agent(SYMBOL, ta_data)
         
-        telegram_msg = f"📊 *TÍN HIỆU PHÂN TÍCH BINGX ({SYMBOL})*\n\n{analysis}"
+        telegram_msg = f"📊 TÍN HIỆU PHÂN TÍCH BINGX ({SYMBOL})*\n\n{analysis}"
         send_telegram_alert(telegram_msg)
         print("Đã gửi thông báo về Telegram thành công!")
     except Exception as e:

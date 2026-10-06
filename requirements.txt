@@ -1,0 +1,4 @@
+requests>=2.31.0
+pandas>=2.0.0
+pandas-ta>=0.3.14b0
+google-genai>=0.1.1

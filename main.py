@@ -1,9 +1,10 @@
 import os
+import sys
 import requests
 import pandas as pd
+import numpy as np
 import ta
 from google import genai
-from google.genai import types
 
 # 1. Cấu hình biến môi trường
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -11,14 +12,20 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 SYMBOL = os.getenv("SYMBOL", "BTC-USDT")
 
-def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=100):
-    """Lấy dữ liệu nến OHLCV từ BingX Perpetual Swap API công khai (không cần API key)"""
+# Tham số từ Pine Script
+MFI_LENGTH = 14
+EMA_LENGTH = 200
+LEFT_BARS = 5
+RIGHT_BARS = 5
+MIN_PIVOT_DIST = 8
+MAX_PIVOT_DIST = 40
+RR_RATIO = 2.0
+SL_BUFFER = 0.002  # 0.2%
+
+def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=300):
+    """Lấy dữ liệu nến OHLCV từ BingX (cần tối thiểu 250+ nến để tính EMA200 và Pivot)"""
     url = "https://open-api.bingx.com/openApi/swap/v3/quote/klines"
-    params = {
-        "symbol": symbol,
-        "interval": interval,
-        "limit": limit
-    }
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
     resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     data = resp.json()
@@ -26,9 +33,7 @@ def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=100):
     if data.get("code") != 0 or "data" not in data:
         raise ValueError(f"Lỗi lấy dữ liệu BingX: {data}")
     
-    # BingX trả về: [time, open, close, high, low, volume, ...]
-    raw_candles = data["data"]
-    df = pd.DataFrame(raw_candles)
+    df = pd.DataFrame(data["data"])
     df = df.rename(columns={
         "time": "timestamp",
         "open": "open",
@@ -38,69 +43,171 @@ def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=100):
         "volume": "volume"
     })
     
-    # Ép kiểu dữ liệu số
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = df[col].astype(float)
         
-    # Đảm bảo sắp xếp nến từ cũ -> mới nhất
     df = df.sort_values("timestamp").reset_index(drop=True)
     return df
 
+def calculate_mfi_divergence(df):
+    """Tái hiện chính xác Pine Script: EMA200, MFI(14), Pivot High/Low & Phân kỳ"""
+    # 1. Tính EMA 200
+    df["ema_200"] = ta.trend.ema_indicator(df["close"], window=EMA_LENGTH)
+    
+    # 2. Tính MFI (hlc3, length=14)
+    df["mfi"] = ta.volume.money_flow_index(
+        high=df["high"], low=df["low"], close=df["close"], volume=df["volume"], window=MFI_LENGTH
+    )
+    
+    highs = df["high"].values
+    lows = df["low"].values
+    mfis = df["mfi"].values
+    n = len(df)
+    
+    # 3. Tìm Pivot High và Pivot Low (left=5, right=5)
+    # Pivot High: cao nhất trong khoảng [i - left, i + right]
+    # Pivot Low: thấp nhất trong khoảng [i - left, i + right]
+    pivot_highs = [] # (index, price, mfi)
+    pivot_lows = []  # (index, price, mfi)
+    
+    for i in range(LEFT_BARS, n - RIGHT_BARS):
+        # Kiểm tra Pivot High
+        is_ph = True
+        for l in range(1, LEFT_BARS + 1):
+            if highs[i] <= highs[i - l]:
+                is_ph = False
+                break
+        if is_ph:
+            for r in range(1, RIGHT_BARS + 1):
+                if highs[i] < highs[i + r]:
+                    is_ph = False
+                    break
+        if is_ph:
+            pivot_highs.append({"bar": i, "price": highs[i], "mfi": mfis[i]})
+            
+        # Kiểm tra Pivot Low
+        is_pl = True
+        for l in range(1, LEFT_BARS + 1):
+            if lows[i] >= lows[i - l]:
+                is_pl = False
+                break
+        if is_pl:
+            for r in range(1, RIGHT_BARS + 1):
+                if lows[i] > lows[i + r]:
+                    is_pl = False
+                    break
+        if is_pl:
+            pivot_lows.append({"bar": i, "price": lows[i], "mfi": mfis[i]})
 
-def calculate_technical_indicators(df):
-    """Tính toán các chỉ báo kỹ thuật: EMA, RSI, ATR"""
-    # Tính EMA 20 và EMA 50
-    df["EMA_20"] = ta.trend.ema_indicator(df["close"], window=20)
-    df["EMA_50"] = ta.trend.ema_indicator(df["close"], window=50)
+    current_price = df["close"].iloc[-1]
+    current_ema200 = df["ema_200"].iloc[-1]
+    current_mfi = df["mfi"].iloc[-1]
+    current_bar = n - 1
     
-    # Tính RSI 14
-    df["RSI_14"] = ta.momentum.rsi(df["close"], window=14)
-    
-    # Tính ATR 14
-    df["ATR_14"] = ta.volatility.average_true_range(df["high"], df["low"], df["close"], window=14)
-    
-    # Lấy nến hiện tại và nến trước đó
-    curr = df.iloc[-1]
-    prev = df.iloc[-2]
-    
-    ta_summary = {
-        "current_price": curr["close"],
-        "rsi_14": round(curr["RSI_14"], 2),
-        "ema_20": round(curr["EMA_20"], 2),
-        "ema_50": round(curr["EMA_50"], 2),
-        "atr_14": round(curr["ATR_14"], 2),
-        "prev_close": prev["close"],
-        "trend_ema": "BULLISH" if curr["EMA_20"] > curr["EMA_50"] else "BEARISH",
-        "recent_high": round(df["high"].tail(20).max(), 2),
-        "recent_low": round(df["low"].tail(20).min(), 2)
+    signal = "NONE"
+    setup = None
+    reason = ""
+
+    # 4. Kiểm tra Bullish Divergence (LONG)
+    if len(pivot_lows) >= 2:
+        last_pl = pivot_lows[-1]
+        prev_pl = pivot_lows[-2]
+        dist = last_pl["bar"] - prev_pl["bar"]
+        
+        # Chỉ kiểm tra nếu pivot vừa mới được xác nhận (trong vòng RIGHT_BARS + 3 nến gần nhất)
+        if (current_bar - (last_pl["bar"] + RIGHT_BARS)) <= 3:
+            if MIN_PIVOT_DIST <= dist <= MAX_PIVOT_DIST:
+                # Giá tạo đáy thấp hơn, nhưng MFI tạo đáy cao hơn
+                if (last_pl["price"] < prev_pl["price"]) and (last_pl["mfi"] > prev_pl["mfi"]):
+                    # Lọc xu hướng EMA 200
+                    if current_price > current_ema200:
+                        signal = "LONG"
+                        sl = round(last_pl["price"] * (1 - SL_BUFFER), 2)
+                        risk = current_price - sl
+                        tp = round(current_price + (risk * RR_RATIO), 2)
+                        setup = {
+                            "signal": "LONG",
+                            "entry": current_price,
+                            "sl": sl,
+                            "tp": tp,
+                            "rr": RR_RATIO,
+                            "last_pivot_price": last_pl["price"],
+                            "prev_pivot_price": prev_pl["price"],
+                            "last_mfi": round(last_pl["mfi"], 2),
+                            "prev_mfi": round(prev_pl["mfi"], 2)
+                        }
+                        reason = "Phân kỳ dương MFI (Bullish Divergence) xác nhận và giá nằm trên EMA 200."
+                    else:
+                        reason = "Có phân kỳ MFI tăng nhưng giá nằm DƯỚI EMA 200 (Bị lọc xu hướng chặn)."
+
+    # 5. Kiểm tra Bearish Divergence (SHORT)
+    if signal == "NONE" and len(pivot_highs) >= 2:
+        last_ph = pivot_highs[-1]
+        prev_ph = pivot_highs[-2]
+        dist = last_ph["bar"] - prev_ph["bar"]
+        
+        if (current_bar - (last_ph["bar"] + RIGHT_BARS)) <= 3:
+            if MIN_PIVOT_DIST <= dist <= MAX_PIVOT_DIST:
+                # Giá tạo đỉnh cao hơn, nhưng MFI tạo đỉnh thấp hơn
+                if (last_ph["price"] > prev_ph["price"]) and (last_ph["mfi"] < prev_ph["mfi"]):
+                    # Lọc xu hướng EMA 200
+                    if current_price < current_ema200:
+                        signal = "SHORT"
+                        sl = round(last_ph["price"] * (1 + SL_BUFFER), 2)
+                        risk = sl - current_price
+                        tp = round(current_price - (risk * RR_RATIO), 2)
+                        setup = {
+                            "signal": "SHORT",
+                            "entry": current_price,
+                            "sl": sl,
+                            "tp": tp,
+                            "rr": RR_RATIO,
+                            "last_pivot_price": last_ph["price"],
+                            "prev_pivot_price": prev_ph["price"],
+                            "last_mfi": round(last_ph["mfi"], 2),
+                            "prev_mfi": round(prev_ph["mfi"], 2)
+                        }
+                        reason = "Phân kỳ âm MFI (Bearish Divergence) xác nhận và giá nằm dưới EMA 200."
+                    else:
+                        reason = "Có phân kỳ MFI giảm nhưng giá nằm TRÊN EMA 200 (Bị lọc xu hướng chặn)."
+
+    return {
+        "current_price": current_price,
+        "ema_200": round(current_ema200, 2),
+        "current_mfi": round(current_mfi, 2),
+        "signal": signal,
+        "setup": setup,
+        "reason": reason,
+        "last_high": pivot_highs[-1]["price"] if pivot_highs else None,
+        "last_low": pivot_lows[-1]["price"] if pivot_lows else None
     }
-    return ta_summary
 
-def ask_ai_agent(symbol, ta_data):
-    """Gửi dữ liệu kỹ thuật tới Gemini để phân tích kế hoạch vào lệnh"""
+def ask_ai_agent(symbol, analysis_data):
+    """Dùng Gemini thẩm định tín hiệu phân kỳ và cấu trúc lệnh"""
     client = genai.Client(api_key=GEMINI_API_KEY)
     
     prompt = f"""
-Bạn là một chuyên gia phân tích kỹ thuật phái sinh Crypto chuyên nghiệp.
-Dưới đây là thông số kỹ thuật khung 1H của cặp {symbol} lấy từ sàn BingX:
-- Giá hiện tại: {ta_data['current_price']}
-- RSI (14): {ta_data['rsi_14']}
-- EMA 20: {ta_data['ema_20']} | EMA 50: {ta_data['ema_50']} (Xu hướng EMA: {ta_data['trend_ema']})
-- ATR (14): {ta_data['atr_14']}
-- Kháng cự gần nhất (20 nến): {ta_data['recent_high']}
-- Hỗ trợ gần nhất (20 nến): {ta_data['recent_low']}
+Bạn là chuyên gia thẩm định chiến lược giao dịch định lượng theo trường phái "MFI Divergence + Trend Filter".
+Dữ liệu quét từ sàn BingX cặp {symbol} khung 1H:
+- Giá hiện tại: {analysis_data['current_price']}
+- EMA 200: {analysis_data['ema_200']} (Giá {'TRÊN' if analysis_data['current_price'] > analysis_data['ema_200'] else 'DƯỚI'} EMA 200)
+- MFI (14): {analysis_data['current_mfi']}
+- Tín hiệu Script: {analysis_data['signal']}
+- Chi tiết tín hiệu: {analysis_data['reason']}
+- Kế hoạch Setup (nếu có): {analysis_data['setup']}
 
-Yêu cầu phân tích:
-1. Đánh giá trạng thái thị trường: Xu hướng chính, động lượng (RSI có quá mua/quá bán không).
-2. Đưa ra khuyến nghị: LONG, SHORT, hoặc ĐỨNG NGOÀI (WAIT).
-3. Nếu có tín hiệu (LONG/SHORT), hãy lập chiến lược cụ thể:
-   - Điểm vào lệnh (Entry Zone)
-   - Cắt lỗ (Stop Loss - dựa trên cấu trúc hỗ trợ/kháng cự hoặc ATR)
-   - Chốt lời (Take Profit 1, Take Profit 2)
-   - Tỷ lệ Risk/Reward (tối thiểu 1:1.5)
-   - Cảnh báo rủi ro ngắn gọn.
+Nhiệm vụ của bạn:
+1. Đánh giá trạng thái: Nếu có tín hiệu ({analysis_data['signal']}), hãy đánh giá độ tin cậy của phân kỳ này kết hợp với vùng hỗ trợ/kháng cự.
+2. Nếu KHÔNG có tín hiệu ({analysis_data['signal']} == 'NONE'), hãy tóm tắt ngắn gọn thị trường đang ở pha nào (tích lũy/chờ phân kỳ) và cảnh báo mức giá cần theo dõi.
+3. Nếu có tín hiệu hợp lệ, hãy trình bày rõ ràng:
+   - HƯỚNG LỆNH: {analysis_data['signal']}
+   - Entry đề xuất
+   - Stop Loss (SL)
+   - Take Profit (TP)
+   - Tỷ lệ R:R
+   - Lưu ý quản lý vốn (khuyến nghị 1-2% rủi ro tài khoản).
 
-Trình bày ngắn gọn, súc tích bằng Tiếng Việt dưới dạng Markdown để gửi qua Telegram.
+Trình bày ngắn gọn, rõ ràng, lịch sự bằng Tiếng Việt.
 """
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -109,36 +216,37 @@ Trình bày ngắn gọn, súc tích bằng Tiếng Việt dưới dạng Markdo
     return response.text
 
 def send_telegram_alert(message):
-    """Gửi thông điệp tới Telegram Bot an toàn, tránh lỗi 400 Markdown"""
+    """Gửi tin nhắn Telegram text thuần để tránh lỗi 400 Markdown"""
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    
-    # 1. Thử gửi dạng text thuần trước (không kèm parse_mode để tránh lỗi cú pháp đặc biệt của AI)
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message
     }
-    
     resp = requests.post(url, json=payload, timeout=10)
-    if not resp.ok:
-        print(f"Chi tiết lỗi từ Telegram API: {resp.text}")
     resp.raise_for_status()
+
 def main():
-    print(f"Đang phân tích {SYMBOL} từ sàn BingX...")
+    if not GEMINI_API_KEY or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Lỗi: Thiếu biến môi trường (Secrets)!")
+        sys.exit(1)
+        
+    print(f"Đang quét tín hiệu MFI Divergence cho {SYMBOL}...")
     try:
-        df = get_bingx_klines(SYMBOL, interval="1h", limit=100)
-        ta_data = calculate_technical_indicators(df)
-        print("Đã tính toán xong chỉ báo kỹ thuật. Đang hỏi AI...")
+        # Lấy 300 nến 1H từ BingX để đủ tính EMA200 và các Pivot
+        df = get_bingx_klines(SYMBOL, interval="1h", limit=300)
+        data = calculate_mfi_divergence(df)
+        print(f"Trạng thái quét: Tín hiệu = {data['signal']}. Đang yêu cầu AI phân tích...")
         
-        analysis = ask_ai_agent(SYMBOL, ta_data)
+        ai_review = ask_ai_agent(SYMBOL, data)
         
-        telegram_msg = f"📊 TÍN HIỆU PHÂN TÍCH BINGX ({SYMBOL})*\n\n{analysis}"
+        status_icon = "🚀" if data["signal"] != "NONE" else "⏳"
+        telegram_msg = f"{status_icon} QUÉT CHIẾN LƯỢC MFI DIVERGENCE (BINGX - {SYMBOL})\n\n{ai_review}"
         send_telegram_alert(telegram_msg)
-        print("Đã gửi thông báo về Telegram thành công!")
+        print("Đã gửi báo cáo chiến lược về Telegram thành công!")
     except Exception as e:
-        err_msg = f"⚠️ Lỗi chạy BingX AI Agent: {str(e)}"
+        err_msg = f"⚠️ Lỗi hệ thống: {str(e)}"
         print(err_msg)
-        if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-            send_telegram_alert(err_msg)
+        send_telegram_alert(err_msg)
 
 if __name__ == "__main__":
     main()

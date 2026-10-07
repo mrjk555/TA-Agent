@@ -160,8 +160,10 @@ def calculate_mfi_divergence(df):
         "last_low": pivot_lows[-1]["price"] if pivot_lows else None
     }
 
+import time
+
 def ask_ai_agent(symbol, analysis_data):
-    """Dùng Gemini phân tích với yêu cầu định dạng HTML, không dùng dấu *"""
+    """Gọi Gemini với cơ chế tự động thử lại (Retry) và chuyển model dự phòng (Fallback) nếu máy chủ Google quá tải (503)"""
     client = genai.Client(api_key=GEMINI_API_KEY)
     
     prompt = f"""
@@ -183,18 +185,51 @@ Nội dung phân tích gồm:
 - Nếu có tín hiệu (LONG/SHORT):
   <b>TÍN HIỆU:</b> [LONG hoặc SHORT]
   <b>Điểm vào lệnh (Entry):</b> [giá]
-  <b>Cắt lỗ (Stop Loss):</b> [giá]
+  <b>Cắt lỗi (Stop Loss):</b> [giá]
   <b>Chốt lời (Take Profit):</b> [giá]
   <b>Tỷ lệ R:R:</b> 2.0
   <b>Khuyến nghị quản trị vốn:</b> [ngắn gọn]
 - Nếu không có tín hiệu (NONE): Tóm tắt các mốc đỉnh/đáy ({analysis_data['last_high']} / {analysis_data['last_low']}) cần chú ý.
 """
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt
-    )
-    return response.text
 
+    # Danh sách các model ưu tiên (nếu model đầu tiên quá tải 503 sẽ tự động chuyển sang model kế tiếp)
+    models_to_try = [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-1.5-flash"
+    ]
+    
+    last_error = None
+    for model_name in models_to_try:
+        # Thử lại tối đa 3 lần cho mỗi model nếu gặp 503
+        for attempt in range(3):
+            try:
+                print(f"Đang gọi mô hình {model_name} (Lần thử {attempt + 1})...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt
+                )
+                return response.text
+            except Exception as e:
+                err_str = str(e)
+                last_error = e
+                # Nếu là lỗi 503 quá tải, chờ 4 giây rồi thử lại
+                if "503" in err_str or "UNAVAILABLE" in err_str or "high demand" in err_str:
+                    print(f"Mô hình {model_name} đang bận (503). Đợi 4 giây thử lại...")
+                    time.sleep(4)
+                else:
+                    # Nếu là lỗi khác (ví dụ sai prompt/quota), thử ngay model tiếp theo
+                    break
+                    
+    # Nếu tất cả các model đều bận sau nhiều lần thử, trả về báo cáo thuần kỹ thuật thay vì để bot chết
+    return (
+        f"<b>THÔNG BÁO TÍN HIỆU KỸ THUẬT (AI TẠM THỜI BẬN)</b>\n\n"
+        f"<b>Trạng thái:</b> {analysis_data['signal']}\n"
+        f"<b>Giá hiện tại:</b> {analysis_data['current_price']}\n"
+        f"<b>Chỉ số MFI:</b> {analysis_data['current_mfi']}\n"
+        f"<b>Chi tiết:</b> {analysis_data['reason']}\n"
+        f"<i>(Lưu ý: Máy chủ AI Google đang quá tải tạm thời nên xuất báo cáo số liệu gốc).</i>"
+    )
 def clean_and_format_message(text):
     """Chuẩn hóa tin nhắn: Chuyển đổi markdown còn sót lại sang HTML bôi đậm và xóa dấu * thừa"""
     # Đổi **text** hoặc *text* thành <b>text</b>

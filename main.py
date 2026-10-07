@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import requests
 import pandas as pd
@@ -12,7 +13,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 SYMBOL = os.getenv("SYMBOL", "BTC-USDT")
 
-# Tham số từ Pine Script (Đã bỏ EMA 200)
+# Tham số Pine Script (Không lọc EMA)
 MFI_LENGTH = 14
 LEFT_BARS = 5
 RIGHT_BARS = 5
@@ -49,8 +50,7 @@ def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=200):
     return df
 
 def calculate_mfi_divergence(df):
-    """Tính toán phân kỳ MFI thuần túy dựa trên Pivot High / Pivot Low (Không lọc EMA)"""
-    # 1. Tính MFI (hlc3, length=14)
+    """Tính toán phân kỳ MFI dựa trên Pivot High / Pivot Low (Không lọc EMA)"""
     df["mfi"] = ta.volume.money_flow_index(
         high=df["high"], low=df["low"], close=df["close"], volume=df["volume"], window=MFI_LENGTH
     )
@@ -60,12 +60,10 @@ def calculate_mfi_divergence(df):
     mfis = df["mfi"].values
     n = len(df)
     
-    # 2. Tìm Pivot High và Pivot Low (left=5, right=5)
-    pivot_highs = [] # (bar_index, price, mfi)
-    pivot_lows = []  # (bar_index, price, mfi)
+    pivot_highs = [] 
+    pivot_lows = []  
     
     for i in range(LEFT_BARS, n - RIGHT_BARS):
-        # Pivot High
         is_ph = True
         for l in range(1, LEFT_BARS + 1):
             if highs[i] <= highs[i - l]:
@@ -79,7 +77,6 @@ def calculate_mfi_divergence(df):
         if is_ph:
             pivot_highs.append({"bar": i, "price": highs[i], "mfi": mfis[i]})
             
-        # Pivot Low
         is_pl = True
         for l in range(1, LEFT_BARS + 1):
             if lows[i] >= lows[i - l]:
@@ -101,16 +98,14 @@ def calculate_mfi_divergence(df):
     setup = None
     reason = ""
 
-    # 3. Kiểm tra Bullish Divergence (LONG) - Không lọc EMA
+    # Bullish Divergence (LONG)
     if len(pivot_lows) >= 2:
         last_pl = pivot_lows[-1]
         prev_pl = pivot_lows[-2]
         dist = last_pl["bar"] - prev_pl["bar"]
         
-        # Kiểm tra nếu pivot vừa mới hình thành gần đây (trong vòng RIGHT_BARS + 3 nến)
         if (current_bar - (last_pl["bar"] + RIGHT_BARS)) <= 3:
             if MIN_PIVOT_DIST <= dist <= MAX_PIVOT_DIST:
-                # Giá tạo đáy thấp hơn, nhưng MFI tạo đáy cao hơn
                 if (last_pl["price"] < prev_pl["price"]) and (last_pl["mfi"] > prev_pl["mfi"]):
                     signal = "LONG"
                     sl = round(last_pl["price"] * (1 - SL_BUFFER), 2)
@@ -125,12 +120,11 @@ def calculate_mfi_divergence(df):
                         "last_pivot_price": last_pl["price"],
                         "prev_pivot_price": prev_pl["price"],
                         "last_mfi": round(last_pl["mfi"], 2),
-                        "prev_mfi": round(prev_pl["mfi"], 2),
-                        "bar_distance": dist
+                        "prev_mfi": round(prev_pl["mfi"], 2)
                     }
-                    reason = f"Xuất hiện Phân kỳ dương MFI (Giá tạo đáy thấp hơn: {prev_pl['price']} -> {last_pl['price']}, nhưng MFI tăng: {round(prev_pl['mfi'], 1)} -> {round(last_pl['mfi'], 1)})."
+                    reason = f"Phân kỳ dương MFI (Đáy giá giảm: {prev_pl['price']} -> {last_pl['price']}, nhưng MFI tăng: {round(prev_pl['mfi'], 1)} -> {round(last_pl['mfi'], 1)})."
 
-    # 4. Kiểm tra Bearish Divergence (SHORT) - Không lọc EMA
+    # Bearish Divergence (SHORT)
     if signal == "NONE" and len(pivot_highs) >= 2:
         last_ph = pivot_highs[-1]
         prev_ph = pivot_highs[-2]
@@ -138,7 +132,6 @@ def calculate_mfi_divergence(df):
         
         if (current_bar - (last_ph["bar"] + RIGHT_BARS)) <= 3:
             if MIN_PIVOT_DIST <= dist <= MAX_PIVOT_DIST:
-                # Giá tạo đỉnh cao hơn, nhưng MFI tạo đỉnh thấp hơn
                 if (last_ph["price"] > prev_ph["price"]) and (last_ph["mfi"] < prev_ph["mfi"]):
                     signal = "SHORT"
                     sl = round(last_ph["price"] * (1 + SL_BUFFER), 2)
@@ -153,10 +146,9 @@ def calculate_mfi_divergence(df):
                         "last_pivot_price": last_ph["price"],
                         "prev_pivot_price": prev_ph["price"],
                         "last_mfi": round(last_ph["mfi"], 2),
-                        "prev_mfi": round(prev_ph["mfi"], 2),
-                        "bar_distance": dist
+                        "prev_mfi": round(prev_ph["mfi"], 2)
                     }
-                    reason = f"Xuất hiện Phân kỳ âm MFI (Giá tạo đỉnh cao hơn: {prev_ph['price']} -> {last_ph['price']}, nhưng MFI giảm: {round(prev_ph['mfi'], 1)} -> {round(last_ph['mfi'], 1)})."
+                    reason = f"Phân kỳ âm MFI (Đỉnh giá tăng: {prev_ph['price']} -> {last_ph['price']}, nhưng MFI giảm: {round(prev_ph['mfi'], 1)} -> {round(last_ph['mfi'], 1)})."
 
     return {
         "current_price": current_price,
@@ -169,30 +161,33 @@ def calculate_mfi_divergence(df):
     }
 
 def ask_ai_agent(symbol, analysis_data):
-    """Dùng Gemini thẩm định tín hiệu phân kỳ MFI thuần"""
+    """Dùng Gemini phân tích với yêu cầu định dạng HTML, không dùng dấu *"""
     client = genai.Client(api_key=GEMINI_API_KEY)
     
     prompt = f"""
 Bạn là chuyên gia phân tích kỹ thuật phái sinh Crypto theo chiến lược "MFI Divergence".
-Dữ liệu quét từ sàn BingX cặp {symbol} khung 1H:
+Dữ liệu quét từ BingX cho {symbol} khung 1H:
 - Giá hiện tại: {analysis_data['current_price']}
-- Chỉ số dòng tiền MFI (14): {analysis_data['current_mfi']}
-- Tín hiệu Script: {analysis_data['signal']}
+- MFI (14): {analysis_data['current_mfi']}
+- Tín hiệu: {analysis_data['signal']}
 - Chi tiết: {analysis_data['reason']}
-- Kế hoạch Setup (nếu có): {analysis_data['setup']}
+- Kế hoạch Setup: {analysis_data['setup']}
 
-Nhiệm vụ của bạn:
-1. Đánh giá trạng thái: Nếu có tín hiệu ({analysis_data['signal']}), phân tích xem phân kỳ này có rơi vào vùng quá mua (MFI > 80) hoặc quá bán (MFI < 20) không.
-2. Nếu KHÔNG có tín hiệu ({analysis_data['signal']} == 'NONE'), tóm tắt ngắn gọn trạng thái MFI hiện tại và các mốc đỉnh/đáy gần nhất ({analysis_data['last_high']} / {analysis_data['last_low']}) cần theo dõi.
-3. Nếu có tín hiệu, hãy trình bày rõ ràng:
-   - TÍN HIỆU: {analysis_data['signal']}
-   - Entry đề xuất
-   - Stop Loss (SL)
-   - Take Profit (TP)
-   - Tỷ lệ R:R (2.0)
-   - Cảnh báo rủi ro & quản lý vốn (1-2% tài khoản).
+QUY TẮC ĐỊNH DẠNG (BẮT BUỘC):
+1. TUYỆT ĐỐI KHÔNG dùng dấu sao (*) hay markdown để định dạng.
+2. Để bôi đậm các keyword quan trọng (như Tín hiệu, Giá, Entry, SL, TP, R:R, Cảnh báo), hãy dùng thẻ HTML <b>từ khóa</b>.
+3. Trình bày nội dung xuống dòng rõ ràng, mạch lạc, dễ đọc trên điện thoại.
 
-Trình bày ngắn gọn, súc tích bằng Tiếng Việt.
+Nội dung phân tích gồm:
+- Nhận định ngắn về trạng thái dòng tiền MFI hiện tại.
+- Nếu có tín hiệu (LONG/SHORT):
+  <b>TÍN HIỆU:</b> [LONG hoặc SHORT]
+  <b>Điểm vào lệnh (Entry):</b> [giá]
+  <b>Cắt lỗ (Stop Loss):</b> [giá]
+  <b>Chốt lời (Take Profit):</b> [giá]
+  <b>Tỷ lệ R:R:</b> 2.0
+  <b>Khuyến nghị quản trị vốn:</b> [ngắn gọn]
+- Nếu không có tín hiệu (NONE): Tóm tắt các mốc đỉnh/đáy ({analysis_data['last_high']} / {analysis_data['last_low']}) cần chú ý.
 """
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -200,33 +195,54 @@ Trình bày ngắn gọn, súc tích bằng Tiếng Việt.
     )
     return response.text
 
+def clean_and_format_message(text):
+    """Chuẩn hóa tin nhắn: Chuyển đổi markdown còn sót lại sang HTML bôi đậm và xóa dấu * thừa"""
+    # Đổi **text** hoặc *text* thành <b>text</b>
+    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
+    text = re.sub(r'\*(.*?)\*', r'<b>\1</b>', text)
+    # Xóa sạch các dấu * còn sót lại nếu có
+    text = text.replace('*', '')
+    return text
+
 def send_telegram_alert(message):
-    """Gửi tin nhắn Telegram text thuần"""
+    """Gửi tin nhắn Telegram bằng chế độ HTML an toàn"""
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    
+    cleaned_message = clean_and_format_message(message)
+    
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
-        "text": message
+        "text": cleaned_message,
+        "parse_mode": "HTML"
     }
     resp = requests.post(url, json=payload, timeout=10)
+    
+    # Nếu thẻ HTML có lỗi cú pháp bất thường, tự động gửi text thuần để không bao giờ bị mất tín hiệu
+    if not resp.ok:
+        plain_text = re.sub(r'<[^>]*>', '', cleaned_message)
+        payload["text"] = plain_text
+        payload.pop("parse_mode", None)
+        resp = requests.post(url, json=payload, timeout=10)
+        
     resp.raise_for_status()
 
 def main():
     if not GEMINI_API_KEY or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Lỗi: Thiếu biến môi trường (Secrets)!")
+        print("Lỗi: Thiếu biến môi trường!")
         sys.exit(1)
         
-    print(f"Đang quét tín hiệu MFI Divergence cho {SYMBOL} (Không lọc EMA)...")
+    print(f"Đang quét tín hiệu MFI Divergence cho {SYMBOL}...")
     try:
         df = get_bingx_klines(SYMBOL, interval="1h", limit=200)
         data = calculate_mfi_divergence(df)
-        print(f"Trạng thái: Tín hiệu = {data['signal']}. Đang yêu cầu AI thẩm định...")
+        print(f"Trạng thái: Tín hiệu = {data['signal']}. Đang yêu cầu AI phân tích...")
         
         ai_review = ask_ai_agent(SYMBOL, data)
         
         status_icon = "🚀" if data["signal"] != "NONE" else "⏳"
-        telegram_msg = f"{status_icon} MFI DIVERGENCE ALERT (BINGX - {SYMBOL})\n\n{ai_review}"
+        telegram_msg = f"{status_icon} <b>MFI DIVERGENCE ALERT ({SYMBOL})</b>\n\n{ai_review}"
         send_telegram_alert(telegram_msg)
-        print("Đã gửi báo cáo chiến lược về Telegram thành công!")
+        print("Đã gửi tin nhắn định dạng bôi đậm đẹp mắt về Telegram!")
     except Exception as e:
         err_msg = f"⚠️ Lỗi hệ thống: {str(e)}"
         print(err_msg)

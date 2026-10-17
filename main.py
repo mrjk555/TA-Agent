@@ -14,8 +14,75 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 # Quét đồng thời BTC và Vàng (XAU)
-SYMBOLS = ["BTC-USDT", "XAU-USDT"]
-INTERVAL = "1h"
+SYMBOLS = ["BTC-USDT", "GOLD"]
+
+def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=250):
+    """
+    Lấy dữ liệu nến OHLCV từ BingX:
+    - Crypto (BTC, ETH...): Gọi Perpetual Swap API
+    - Vàng (GOLD / XAU): Gọi Standard Futures API của BingX
+    """
+    # Nếu là Vàng (GOLD hoặc XAU)
+    if "GOLD" in symbol.upper() or "XAU" in symbol.upper():
+        url = "https://open-api.bingx.com/openApi/contract/v1/kline"
+        params = {
+            "symbol": "GOLD",
+            "interval": interval,
+            "limit": limit
+        }
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        
+        # Nếu endpoint contract v1 không có, thử endpoint market v1
+        if data.get("code") != 0 or not data.get("data"):
+            url_alt = "https://open-api.bingx.com/openApi/market/v1/kline"
+            resp = requests.get(url_alt, params={"symbol": "GOLD", "interval": interval, "limit": limit}, timeout=15)
+            data = resp.json()
+            
+        if data.get("code") != 0 or not data.get("data"):
+            # Fallback sang Swap V2 nếu tài khoản kích hoạt Swap Gold
+            url_swap = "https://open-api.bingx.com/openApi/swap/v2/quote/klines"
+            resp = requests.get(url_swap, params={"symbol": "XAU-USDT", "interval": interval, "limit": limit}, timeout=15)
+            data = resp.json()
+
+        if data.get("code") != 0 or not data.get("data"):
+            raise ValueError(f"Không thể lấy dữ liệu Vàng từ BingX: {data}")
+
+    else:
+        # Đối với Crypto thông thường (BTC-USDT)
+        url = "https://open-api.bingx.com/openApi/swap/v3/quote/klines"
+        params = {"symbol": symbol, "interval": interval, "limit": limit}
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("code") != 0 or not data.get("data"):
+            raise ValueError(f"Lỗi lấy dữ liệu {symbol} từ BingX: {data}")
+
+    # Chuẩn hóa DataFrame
+    raw_data = data["data"]
+    df = pd.DataFrame(raw_data)
+    
+    # Chuẩn hóa tên cột
+    rename_map = {}
+    for col in df.columns:
+        c_low = col.lower()
+        if "time" in c_low: rename_map[col] = "timestamp"
+        elif "open" in c_low: rename_map[col] = "open"
+        elif "high" in c_low: rename_map[col] = "high"
+        elif "low" in c_low: rename_map[col] = "low"
+        elif "close" in c_low: rename_map[col] = "close"
+        elif "vol" in c_low: rename_map[col] = "volume"
+        
+    df = df.rename(columns=rename_map)
+    for col in ["open", "high", "low", "close", "volume"]:
+        if col in df.columns:
+            df[col] = df[col].astype(float)
+        else:
+            df[col] = 1.0  # Dự phòng nếu volume của Vàng trả về rỗng
+            
+    df = df.sort_values("timestamp").reset_index(drop=True)
+    return df
 
 # ==================== 2. THAM SỐ CHIẾN LƯỢC ====================
 MFI_LENGTH = 14

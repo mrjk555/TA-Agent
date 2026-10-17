@@ -13,7 +13,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Danh sách cặp tài sản quét
+# Danh sách tài sản cần quét và khung thời gian
 SYMBOLS = ["BTC-USDT", "XAU-USDT"]
 INTERVAL = "1h"
 
@@ -31,9 +31,9 @@ ATR_MULT = 3.0              # 3x ATR
 RR_RATIO = 2.0
 SL_BUFFER = 0.002           # 0.2%
 
-# ==================== 3. CÁC HÀM TÍNH TOÁN KỸ THUẬT (VECTOR HÓA) ====================
+# ==================== 3. CÁC HÀM TÍNH TOÁN KỸ THUẬT ====================
 def calc_wma(series, length):
-    """Tính WMA chuẩn xác và nhanh bằng Numpy"""
+    """Tính Weighted Moving Average (WMA) chuẩn Pine Script"""
     weights = np.arange(1, length + 1)
     return series.rolling(length).apply(lambda s: np.dot(s, weights) / weights.sum(), raw=True)
 
@@ -59,20 +59,16 @@ def pine_mfi(df, length=14):
     pos_sum = pd.Series(pos_flow, index=df.index).rolling(window=length).sum()
     neg_sum = pd.Series(neg_flow, index=df.index).rolling(window=length).sum()
     
-    # Tránh chia cho 0
     neg_sum = neg_sum.replace(0, 0.00001)
     mfr = pos_sum / neg_sum
     mfi = 100.0 - (100.0 / (1.0 + mfr))
     return mfi
 
 def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=250):
-    """Lấy dữ liệu nến: Tự động hỗ trợ cả Crypto và Vàng (XAU/GOLD) với cơ chế đa endpoint"""
+    """Lấy dữ liệu nến: Tự động hỗ trợ cả Crypto và Vàng với cơ chế đa endpoint"""
     endpoints = [
-        # Endpoint 1: Swap V3 (Chuẩn nhất cho BTC và hầu hết tài sản)
         ("https://open-api.bingx.com/openApi/swap/v3/quote/klines", symbol),
-        # Endpoint 2: Swap V2 (Thường chứa XAU-USDT)
         ("https://open-api.bingx.com/openApi/swap/v2/quote/klines", symbol),
-        # Endpoint 3: Standard Contract nếu symbol là Vàng
         ("https://open-api.bingx.com/openApi/market/v1/kline", "GOLD" if "XAU" in symbol or "GOLD" in symbol else symbol)
     ]
     
@@ -119,7 +115,6 @@ def calculate_strategy(df):
     df["mfi_hma"] = calc_hma(df["mfi_raw"], length=HMA_SMOOTHING)
     df["atr"] = ta.volatility.average_true_range(df["high"], df["low"], df["close"], window=14)
     
-    # Điền giá trị nếu HMA chưa đủ nến khởi động
     df["mfi_hma"] = df["mfi_hma"].bfill()
     
     highs = df["high"].values
@@ -181,4 +176,169 @@ def calculate_strategy(df):
                 if (last_pl_price < prev_pl_price) and (last_mfi_pl > prev_mfi_pl):
                     pullback_pct = abs(curr_price - last_pl_price) / last_pl_price
                     atr_distance = abs(curr_price - last_pl_price)
-                    if pullback_pct <= MAX_PULLBACK_PCT
+                    if pullback_pct <= MAX_PULLBACK_PCT and atr_distance <= (ATR_MULT * curr_atr):
+                        sl = round(last_pl_price * (1 - SL_BUFFER), 2)
+                        tp = round(curr_price + (curr_price - sl) * RR_RATIO, 2)
+                        signals.append({
+                            "bar": i,
+                            "type": "LONG",
+                            "price": curr_price,
+                            "sl": sl,
+                            "tp": tp
+                        })
+
+        # --- Kiểm tra Bearish Divergence (SHORT) ---
+        if is_ph and last_ph_bar and prev_ph_bar:
+            dist = last_ph_bar - prev_ph_bar
+            if MIN_PIVOT_DIST <= dist <= MAX_PIVOT_DIST:
+                if (last_ph_price > prev_ph_price) and (last_mfi_ph < prev_mfi_ph):
+                    pullback_pct = abs(curr_price - last_ph_price) / last_ph_price
+                    atr_distance = abs(curr_price - last_ph_price)
+                    if pullback_pct <= MAX_PULLBACK_PCT and atr_distance <= (ATR_MULT * curr_atr):
+                        sl = round(last_ph_price * (1 + SL_BUFFER), 2)
+                        tp = round(curr_price - (sl - curr_price) * RR_RATIO, 2)
+                        signals.append({
+                            "bar": i,
+                            "type": "SHORT",
+                            "price": curr_price,
+                            "sl": sl,
+                            "tp": tp
+                        })
+
+    latest_signal = "NONE"
+    setup = None
+    curr_close = df["close"].iloc[-1]
+    
+    if signals:
+        last_sig = signals[-1]
+        if (n - 1 - last_sig["bar"]) <= WAIT_HOURS:
+            if last_sig["type"] == "LONG" and curr_close >= last_sig["sl"]:
+                latest_signal = "LONG"
+                setup = last_sig
+            elif last_sig["type"] == "SHORT" and curr_close <= last_sig["sl"]:
+                latest_signal = "SHORT"
+                setup = last_sig
+
+    current_mfi_val = round(df["mfi_hma"].iloc[-1], 1) if not pd.isna(df["mfi_hma"].iloc[-1]) else 50.0
+    
+    if current_mfi_val >= 80:
+        mfi_zone = "Quá mua"
+    elif current_mfi_val <= 20:
+        mfi_zone = "Quá bán"
+    elif 40 <= current_mfi_val <= 60:
+        mfi_zone = "Trung lập"
+    else:
+        mfi_zone = "Suy yếu"
+
+    return {
+        "current_price": round(curr_close, 2),
+        "current_mfi": current_mfi_val,
+        "mfi_zone": mfi_zone,
+        "signal": latest_signal,
+        "setup": setup,
+        "resistance": round(last_ph_price, 2) if last_ph_price else round(df["high"].tail(20).max(), 2),
+        "support": round(last_pl_price, 2) if last_pl_price else round(df["low"].tail(20).min(), 2)
+    }
+
+# ==================== 4. GỌI GEMINI AI & GỬI TELEGRAM ====================
+def ask_ai_agent(symbol, tf, data):
+    pair_name = "XAU/USDT (Vàng)" if "XAU" in symbol.upper() or "GOLD" in symbol.upper() else "BTC/USDT"
+    
+    if data['signal'] == "LONG":
+        signal_text = "PHÂN KỲ TĂNG (BULLISH DIVERGENCE)"
+    elif data['signal'] == "SHORT":
+        signal_text = "PHÂN KỲ GIẢM (BEARISH DIVERGENCE)"
+    else:
+        signal_text = "KHÔNG CÓ TÍN HIỆU"
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    
+    prompt = f"""
+Bạn là hệ thống tạo báo cáo tín hiệu giao dịch tự động.
+Dữ liệu:
+- Cặp: {pair_name} | Khung: {tf}
+- Giá hiện tại: {data['current_price']}
+- MFI(14): {data['current_mfi']} ({data['mfi_zone']})
+- Tín hiệu: {signal_text}
+- Kháng cự: {data['resistance']}
+- Hỗ trợ: {data['support']}
+- Setup lệnh (nếu có): {data['setup']}
+
+YÊU CẦU ĐỊNH DẠNG BẮT BUỘC:
+1. Độ dài: Tối đa 8 - 10 dòng. Sử dụng bullet points (•) và emoji trực quan.
+2. TUYỆT ĐỐI KHÔNG dùng dấu sao (*). Dùng thẻ <b>từ khóa</b> để in đậm.
+3. TUYỆT ĐỐI KHÔNG xưng hô chuyên gia hay viết bất kỳ câu mở đầu/kết luận nào.
+4. Xuất CHÍNH XÁC theo cấu trúc sau:
+
+⚡ <b>{pair_name}</b> | Khung <b>{tf}</b>
+• <b>Giá:</b> {data['current_price']}
+• <b>MFI(14):</b> {data['current_mfi']} ({data['mfi_zone']})
+• <b>Tín hiệu:</b> {signal_text}
+
+📊 <b>Mốc kỹ thuật:</b>
+• <b>Kháng cự:</b> {data['resistance']}
+• <b>Hỗ trợ:</b> {data['support']}
+
+🎯 <b>Hành động nhanh:</b> [Viết đúng 1 câu duy nhất gợi ý hành động cụ thể, ví dụ nếu có tín hiệu thì đưa Entry/SL/TP, nếu không thì tóm tắt vùng giá cần chờ phản ứng].
+"""
+
+    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    for m in models:
+        for _ in range(3):
+            try:
+                resp = client.models.generate_content(model=m, contents=prompt)
+                return resp.text.replace('*', '')
+            except Exception as e:
+                if "503" in str(e) or "UNAVAILABLE" in str(e):
+                    time.sleep(3)
+                else:
+                    break
+
+    action = f"Chờ phản ứng tại hỗ trợ {data['support']} hoặc kháng cự {data['resistance']}." if data['signal'] == "NONE" else f"Vào lệnh: Entry {data['setup']['price']}, SL {data['setup']['sl']}, TP {data['setup']['tp']}."
+    return f"""⚡ <b>{pair_name}</b> | Khung <b>{tf}</b>
+• <b>Giá:</b> {data['current_price']}
+• <b>MFI(14):</b> {data['current_mfi']} ({data['mfi_zone']})
+• <b>Tín hiệu:</b> {signal_text}
+
+📊 <b>Mốc kỹ thuật:</b>
+• <b>Kháng cự:</b> {data['resistance']}
+• <b>Hỗ trợ:</b> {data['support']}
+
+🎯 <b>Hành động nhanh:</b> {action}"""
+
+def clean_and_format_message(text):
+    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
+    text = re.sub(r'\*(.*?)\*', r'<b>\1</b>', text)
+    return text.replace('*', '').strip()
+
+def send_telegram_alert(message):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    cleaned = clean_and_format_message(message)
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": cleaned, "parse_mode": "HTML"}
+    resp = requests.post(url, json=payload, timeout=10)
+    if not resp.ok:
+        payload["text"] = re.sub(r'<[^>]*>', '', cleaned)
+        payload.pop("parse_mode", None)
+        requests.post(url, json=payload, timeout=10)
+
+def main():
+    if not GEMINI_API_KEY or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Lỗi: Thiếu Secrets cấu hình!")
+        sys.exit(1)
+        
+    for symbol in SYMBOLS:
+        print(f"--- Đang phân tích {symbol} ---")
+        try:
+            df = get_bingx_klines(symbol, interval=INTERVAL, limit=250)
+            data = calculate_strategy(df)
+            
+            message = ask_ai_agent(symbol, INTERVAL, data)
+            send_telegram_alert(message)
+            print(f"Đã gửi thông báo {symbol} thành công!")
+            time.sleep(2)
+        except Exception as e:
+            print(f"Lỗi khi xử lý {symbol}: {e}")
+            send_telegram_alert(f"⚠️ Lỗi quét {symbol}: {str(e)}")
+
+if __name__ == "__main__":
+    main()

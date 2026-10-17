@@ -270,7 +270,7 @@ def calculate_strategy(df):
 
 # ==================== 4. GỌI GEMINI AI & GỬI TELEGRAM ====================
 def ask_ai_agent(symbol, tf, data):
-    pair_name = "XAU/USDT (Vàng)" if "XAU" in symbol else "BTC/USDT"
+    pair_name = "VÀNG (GOLD / XAU)" if "GOLD" in symbol or "XAU" in symbol else "BTC/USDT"
     
     if data['signal'] == "LONG":
         signal_text = "PHÂN KỲ TĂNG (BULLISH DIVERGENCE)"

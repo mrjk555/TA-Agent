@@ -13,8 +13,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Danh sách tài sản cần quét và khung thời gian
-SYMBOLS = ["BTC-USDT", "XAU-USDT"]
+# Chỉ quét duy nhất BTC-USDT
+SYMBOL = "BTC-USDT"
 INTERVAL = "1h"
 
 # ==================== 2. THAM SỐ CHIẾN LƯỢC TRADINGVIEW ====================
@@ -33,7 +33,7 @@ SL_BUFFER = 0.002           # 0.2%
 
 # ==================== 3. CÁC HÀM TÍNH TOÁN KỸ THUẬT ====================
 def calc_wma(series, length):
-    """Tính Weighted Moving Average (WMA) chuẩn Pine Script"""
+    """Tính WMA chuẩn Pine Script"""
     weights = np.arange(1, length + 1)
     return series.rolling(length).apply(lambda s: np.dot(s, weights) / weights.sum(), raw=True)
 
@@ -65,30 +65,17 @@ def pine_mfi(df, length=14):
     return mfi
 
 def get_bingx_klines(symbol="BTC-USDT", interval="1h", limit=250):
-    """Lấy dữ liệu nến: Tự động hỗ trợ cả Crypto và Vàng với cơ chế đa endpoint"""
-    endpoints = [
-        ("https://open-api.bingx.com/openApi/swap/v3/quote/klines", symbol),
-        ("https://open-api.bingx.com/openApi/swap/v2/quote/klines", symbol),
-        ("https://open-api.bingx.com/openApi/market/v1/kline", "GOLD" if "XAU" in symbol or "GOLD" in symbol else symbol)
-    ]
+    """Lấy dữ liệu nến Perpetual Swap từ BingX"""
+    url = "https://open-api.bingx.com/openApi/swap/v3/quote/klines"
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
     
-    data = None
-    for url, sym in endpoints:
-        try:
-            params = {"symbol": sym, "interval": interval, "limit": limit}
-            resp = requests.get(url, params=params, timeout=10)
-            if resp.status_code == 200:
-                res_json = resp.json()
-                if res_json.get("code") == 0 and res_json.get("data"):
-                    data = res_json["data"]
-                    break
-        except Exception:
-            continue
-            
-    if not data:
-        raise ValueError(f"Không thể lấy dữ liệu cho {symbol} qua các API BingX.")
+    if data.get("code") != 0 or not data.get("data"):
+        raise ValueError(f"Lỗi lấy dữ liệu {symbol} từ BingX: {data}")
 
-    df = pd.DataFrame(data)
+    df = pd.DataFrame(data["data"])
     rename_map = {}
     for col in df.columns:
         c_low = col.lower()
@@ -231,18 +218,18 @@ def calculate_strategy(df):
         mfi_zone = "Suy yếu"
 
     return {
-        "current_price": round(curr_close, 2),
+        "current_price": round(curr_close, 1),
         "current_mfi": current_mfi_val,
         "mfi_zone": mfi_zone,
         "signal": latest_signal,
         "setup": setup,
-        "resistance": round(last_ph_price, 2) if last_ph_price else round(df["high"].tail(20).max(), 2),
-        "support": round(last_pl_price, 2) if last_pl_price else round(df["low"].tail(20).min(), 2)
+        "resistance": round(last_ph_price, 1) if last_ph_price else round(df["high"].tail(20).max(), 1),
+        "support": round(last_pl_price, 1) if last_pl_price else round(df["low"].tail(20).min(), 1)
     }
 
 # ==================== 4. GỌI GEMINI AI & GỬI TELEGRAM ====================
 def ask_ai_agent(symbol, tf, data):
-    pair_name = "XAU/USDT (Vàng)" if "XAU" in symbol.upper() or "GOLD" in symbol.upper() else "BTC/USDT"
+    pair_name = "BTC/USDT"
     
     if data['signal'] == "LONG":
         signal_text = "PHÂN KỲ TĂNG (BULLISH DIVERGENCE)"
@@ -326,19 +313,17 @@ def main():
         print("Lỗi: Thiếu Secrets cấu hình!")
         sys.exit(1)
         
-    for symbol in SYMBOLS:
-        print(f"--- Đang phân tích {symbol} ---")
-        try:
-            df = get_bingx_klines(symbol, interval=INTERVAL, limit=250)
-            data = calculate_strategy(df)
-            
-            message = ask_ai_agent(symbol, INTERVAL, data)
-            send_telegram_alert(message)
-            print(f"Đã gửi thông báo {symbol} thành công!")
-            time.sleep(2)
-        except Exception as e:
-            print(f"Lỗi khi xử lý {symbol}: {e}")
-            send_telegram_alert(f"⚠️ Lỗi quét {symbol}: {str(e)}")
+    print(f"--- Đang quét và phân tích {SYMBOL} ---")
+    try:
+        df = get_bingx_klines(SYMBOL, interval=INTERVAL, limit=250)
+        data = calculate_strategy(df)
+        
+        message = ask_ai_agent(SYMBOL, INTERVAL, data)
+        send_telegram_alert(message)
+        print(f"Đã gửi báo cáo {SYMBOL} thành công về Telegram!")
+    except Exception as e:
+        print(f"Lỗi khi xử lý {SYMBOL}: {e}")
+        send_telegram_alert(f"⚠️ Lỗi quét {SYMBOL}: {str(e)}")
 
 if __name__ == "__main__":
     main()

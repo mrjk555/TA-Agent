@@ -256,6 +256,21 @@ def _classify_mfi_zone(mfi_val: float) -> str:
     return "Quá bán"
 
 
+def _calc_price_change_pct(timestamps: np.ndarray, closes: np.ndarray, hours: int) -> float | None:
+    """Tính phần trăm thay đổi giá đóng cửa trong `hours` giờ gần nhất."""
+    if len(timestamps) < 2:
+        return None
+    target_ts = int(timestamps[-1]) - hours * 3_600_000
+    diffs = np.abs(timestamps[:-1] - target_ts)
+    idx = int(np.argmin(diffs))
+    if diffs[idx] > 3_600_000:
+        return None
+    ref_price = float(closes[idx])
+    if ref_price <= 0:
+        return None
+    return round(((float(closes[-1]) - ref_price) / ref_price) * 100.0, 2)
+
+
 def calculate_strategy(df: pd.DataFrame) -> dict:
     """Tái hiện chiến lược HMA-MFI Divergence chuẩn TradingView trên nến đã đóng."""
     df = df.copy()
@@ -343,6 +358,8 @@ def calculate_strategy(df: pd.DataFrame) -> dict:
 
     return {
         "current_price": round(float(curr_close), 1),
+        "change_4h_pct": _calc_price_change_pct(timestamps, closes, 4),
+        "change_24h_pct": _calc_price_change_pct(timestamps, closes, 24),
         "current_mfi": current_mfi_val,
         "mfi_zone": _classify_mfi_zone(current_mfi_val),
         "signal": latest_signal,
@@ -353,6 +370,17 @@ def calculate_strategy(df: pd.DataFrame) -> dict:
 
 
 # ==================== 4. GỌI GEMINI AI & GỬI TELEGRAM ====================
+def _format_pct_change(pct: float | None) -> str:
+    """Định dạng phần trăm biến động giá kèm emoji trực quan."""
+    if pct is None:
+        return "N/A"
+    if pct > 0:
+        return f"🟢 +{pct:.2f}%"
+    if pct < 0:
+        return f"🔴 {pct:.2f}%"
+    return "⚪ 0.00%"
+
+
 def _generate_quick_action(pair_name: str, tf: str, data: dict, signal_text: str) -> str:
     """Nhờ Gemini viết đúng 1 câu gợi ý hành động; fallback xác định nếu API lỗi."""
     setup = data["setup"]
@@ -370,6 +398,7 @@ Viết ĐÚNG 1 câu tiếng Việt ngắn gọn (tối đa 25 từ) gợi ý h�
 Không dùng markdown, không dấu sao (*), không thẻ HTML, không mở đầu hay giải thích thêm.
 - Cặp: {pair_name} | Khung: {tf}
 - Giá đóng nến gần nhất: {data['current_price']}
+- Biến động giá: 4h ({data['change_4h_pct']}%) | 24h ({data['change_24h_pct']}%)
 - MFI(14)-HMA: {data['current_mfi']} ({data['mfi_zone']})
 - Tín hiệu: {signal_text}
 - Kháng cự: {data['resistance']} | Hỗ trợ: {data['support']}
@@ -417,9 +446,13 @@ def ask_ai_agent(symbol: str, tf: str, data: dict) -> str:
             f"SL {setup['sl']} | TP {setup['tp']}"
         )
 
+    chg_4h_text = _format_pct_change(data["change_4h_pct"])
+    chg_24h_text = _format_pct_change(data["change_24h_pct"])
+
     return (
         f"⚡ <b>{html.escape(pair_name)}</b> | Khung <b>{html.escape(tf)}</b>\n"
         f"• <b>Giá đóng nến:</b> {data['current_price']}\n"
+        f"• <b>Biến động:</b> 4h: {chg_4h_text} | 24h: {chg_24h_text}\n"
         f"• <b>MFI(14):</b> {data['current_mfi']} ({html.escape(data['mfi_zone'])})\n"
         f"• <b>Tín hiệu:</b> {html.escape(signal_text)}"
         f"{setup_block}\n\n"
